@@ -514,38 +514,42 @@ def cmd_show(args):
             print()
 
     # ── MTProto Proxies ──
-    # Check for MTProto ports in forwarded ports
-    mtproto_ports = []
-    for port in config.get("forward_ports", []):
-        # Heuristic: ports 18888+ are likely MTProto
-        if port >= 18888:
-            mtproto_ports.append(port)
+    mtproto_list = config.get("mtproto_proxies", [])
 
-    # Also check config
-    for mt in config.get("mtproto_proxies", []):
-        if mt["port"] not in mtproto_ports:
-            mtproto_ports.append(mt["port"])
-
-    if mtproto_ports:
+    if mtproto_list:
         print(f"  {Colors.BOLD}MTProto Proxies (Telegram){Colors.END}")
-        print(f"  ┌─────────────────────────────────────────────────────────────┐")
-        print(f"  │  Get links from Main VPS:                                   │")
-        print(f"  │  ssh root@{main_ip} 'journalctl -u mtproto-proxy --no-pager | grep tg://proxy'{''}│")
-        print(f"  │                                                              │")
-        print(f"  │  {Colors.DIM}Replace EXIT_IP in links with Bridge IP: {bridge_ip}{Colors.END}{' ' * max(0, 10 - len(bridge_ip))}│")
-        print(f"  │                                                              │")
-        print(f"  │  {Colors.BOLD}Quick Links (Classic mode — works with ALL Telegram):{Colors.END}      │")
-        print(f"  │                                                              │")
-        for port in mtproto_ports:
-            label = "London" if port in (18888, 18889) else "Canada"
-            # We can't construct the link without the secret, so show the command
-            padding = ' ' * max(0, 20 - len(str(port)))
-            print(f"  │  Port {port} ({label}):                                          │")
-            print(f"  │    ssh root@{main_ip} 'journalctl -u mtproto* --no-pager   │")
-            grep_cmd = f"grep tg://proxy | grep port={port}"
-            print(f"  │      | {grep_cmd}'{padding}│")
-        print(f"  └─────────────────────────────────────────────────────────────┘")
-        print()
+
+        for mt in mtproto_list:
+            mt_port = mt["port"]
+            mt_label = mt.get("label", f"Port {mt_port}")
+            mt_secret = mt.get("secret")
+            mt_domain = mt.get("tls_domain", "www.google.com")
+
+            # Generate links if we have the secret
+            domain_hex = mt_domain.encode().hex()
+            # .domain hex (with leading dot)
+            dot_domain_hex = ("." + mt_domain).encode().hex()
+
+            classic_link = f"https://t.me/proxy?server={bridge_ip}&port={mt_port}&secret={mt_secret}"
+            tls_link = f"https://t.me/proxy?server={bridge_ip}&port={mt_port}&secret=ee{mt_secret}{dot_domain_hex}"
+
+            print(f"  ┌─── {mt_label} (port {mt_port}) ─────────────────────────────┐")
+            print(f"  │  Server:    {bridge_ip:<50}│")
+            print(f"  │  Port:      {mt_port:<50}│")
+            print(f"  │  Tunnel:    SOCKS5:{mt.get('socks_port', 1111):<45}│")
+            if mt_secret:
+                print(f"  │  Secret:    {mt_secret:<50}│")
+            print(f"  │                                                              │")
+            print(f"  │  {Colors.BOLD}Tap to add (Classic — all Telegram versions):{Colors.END}             │")
+            # Wrap link
+            for line in textwrap.wrap(classic_link, width=58):
+                print(f"  │  {line:<60}│")
+            print(f"  │                                                              │")
+            print(f"  │  {Colors.BOLD}Tap to add (TLS — newer Telegram, better obfuscation):{Colors.END}    │")
+            for line in textwrap.wrap(tls_link, width=58):
+                print(f"  │  {line:<60}│")
+            print(f"  └──────────────────────────────────────────────────────────┘")
+            print()
 
     # ── Other Proxies ──
     print(f"  {Colors.BOLD}Other Proxies (on Bridge VPS){Colors.END}")
@@ -1169,12 +1173,21 @@ def cmd_fix(args):
 
 def get_bridge_ip():
     """Get the bridge VPS public IP."""
-    result = run("curl -s --connect-timeout 3 https://api.ipify.org", capture=True, check=False)
-    if result and validate_ip(result) is None:
-        return result
-    result = run("curl -s --connect-timeout 3 https://ifconfig.me", capture=True, check=False)
-    if result and validate_ip(result) is None:
-        return result
+    # First try from saved config
+    config = load_config()
+    if config.get("bridge_vps_ip"):
+        return config["bridge_vps_ip"]
+    # Try external service (bypass proxychains)
+    try:
+        result = subprocess.run(
+            ["bash", "-c", "LD_PRELOAD='' curl -s --connect-timeout 3 https://api.ipify.org"],
+            capture_output=True, text=True, timeout=10
+        )
+        ip = result.stdout.strip()
+        if ip and validate_ip(ip) is None:
+            return ip
+    except Exception:
+        pass
     return "YOUR_BRIDGE_IP"
 
 

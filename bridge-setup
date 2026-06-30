@@ -1,0 +1,1285 @@
+#!/usr/bin/env python3
+"""
+Iran Bridge VPS Setup Tool
+==========================
+Automated setup for VLESS+WebSocket and MTProto proxy relay.
+
+Architecture:
+    [Phone] → [Bridge VPS] → [Main VPS] → [Exit Server] → Internet
+
+The bridge relays traffic via iptables DNAT to the main VPS,
+which tunnels it out via KCP to a clean exit server.
+
+Usage:
+    bridge-setup init          Interactive setup wizard
+    bridge-setup show          Show all tunnels, links, and configs
+    bridge-setup status        Check all services
+    bridge-setup add-mtproto   Add a new MTProto proxy
+    bridge-setup add-vless     Add a new VLESS tunnel
+    bridge-setup list          List all configured proxies
+    bridge-setup remove        Remove a proxy
+    bridge-setup fix           Diagnose and fix issues
+"""
+
+import argparse
+import json
+import os
+import secrets
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+# ─── Constants ───────────────────────────────────────────────────────────────
+
+CONFIG_DIR = Path("/etc/bridge-setup")
+CONFIG_FILE = CONFIG_DIR / "config.json"
+CADDY_CONFIG = Path("/etc/caddy/Caddyfile")
+XRAY_CONFIG = Path("/usr/local/etc/xray/config.json")
+IPTABLES_RULES = Path("/etc/iptables/rules.v4")
+
+# ─── Utilities ───────────────────────────────────────────────────────────────
+
+class Colors:
+    OK = "\033[92m"
+    WARN = "\033[93m"
+    FAIL = "\033[91m"
+    INFO = "\033[94m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    END = "\033[0m"
+
+def ok(msg): print(f"  {Colors.OK}✓{Colors.END} {msg}")
+def warn(msg): print(f"  {Colors.WARN}⚠{Colors.END} {msg}")
+def fail(msg): print(f"  {Colors.FAIL}✗{Colors.END} {msg}")
+def info(msg): print(f"  {Colors.INFO}ℹ{Colors.END} {msg}")
+def header(msg): print(f"\n{Colors.BOLD}{msg}{Colors.END}")
+def dim(msg): print(f"  {Colors.DIM}{msg}{Colors.END}")
+
+def run(cmd, check=True, capture=False):
+    """Run a shell command."""
+    result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    if check and result.returncode != 0:
+        if not capture:
+            fail(f"Command failed: {cmd}")
+            if result.stderr:
+                dim(result.stderr.strip())
+        return None
+    return result.stdout.strip() if capture else result
+
+def ask(prompt, default=None, validator=None):
+    """Ask user for input with optional default and validation."""
+    while True:
+        suffix = f" [{default}]" if default else ""
+        value = input(f"  {prompt}{suffix}: ").strip()
+        if not value and default:
+            value = default
+        if not value:
+            fail("This field is required.")
+            continue
+        if validator:
+            err = validator(value)
+            if err:
+                fail(err)
+                continue
+        return value
+
+def ask_int(prompt, default=None, min_val=None, max_val=None):
+    """Ask for integer input."""
+    def validate(v):
+        try:
+            n = int(v)
+        except ValueError:
+            return "Must be a number."
+        if min_val and n < min_val:
+            return f"Must be >= {min_val}."
+        if max_val and n > max_val:
+            return f"Must be <= {max_val}."
+        return None
+    return int(ask(prompt, str(default) if default else None, validate))
+
+def ask_yn(prompt, default=True):
+    """Ask yes/no question."""
+    suffix = "[Y/n]" if default else "[y/N]"
+    value = input(f"  {prompt} {suffix}: ").strip().lower()
+    if not value:
+        return default
+    return value in ("y", "yes")
+
+def load_config():
+    """Load saved configuration."""
+    if CONFIG_FILE.exists():
+        with open(CONFIG_FILE) as f:
+            return json.load(f)
+    return {
+        "main_vps_ip": None,
+        "bridge_vps_ip": None,
+        "domain": None,
+        "mtproto_proxies": [],
+        "vless_proxies": [],
+    }
+
+def save_config(config):
+    """Save configuration."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(config, f, indent=2)
+
+def validate_ip(v):
+    """Validate IP address format."""
+    parts = v.split(".")
+    if len(parts) != 4:
+        return "Invalid IP format (need x.x.x.x)."
+    for p in parts:
+        try:
+            n = int(p)
+            if n < 0 or n > 255:
+                return "Each octet must be 0-255."
+        except ValueError:
+            return "Invalid IP format."
+    return None
+
+def validate_domain(v):
+    """Basic domain validation."""
+    if " " in v:
+        return "Domain cannot contain spaces."
+    if "." not in v:
+        return "Domain must have at least one dot (e.g., vpn.example.com)."
+    return None
+
+def validate_port(v):
+    """Validate port number."""
+    try:
+        n = int(v)
+        if n < 1 or n > 65535:
+            return "Port must be 1-65535."
+    except ValueError:
+        return "Must be a number."
+    return None
+
+# ─── Service Checks ──────────────────────────────────────────────────────────
+
+def check_service(name):
+    """Check if a systemd service is active."""
+    result = subprocess.run(
+        ["systemctl", "is-active", name],
+        capture_output=True, text=True
+    )
+    return result.stdout.strip() == "active"
+
+def check_port(port):
+    """Check if a port is listening."""
+    result = subprocess.run(
+        ["ss", "-tlnp"],
+        capture_output=True, text=True
+    )
+    return f":{port} " in result.stdout
+
+def check_binary(name):
+    """Check if a binary exists in PATH."""
+    result = subprocess.run(
+        ["which", name],
+        capture_output=True, text=True
+    )
+    return result.returncode == 0
+
+def check_caddy_cert(domain):
+    """Check if Caddy has a valid cert for domain."""
+    result = subprocess.run(
+        ["openssl", "s_client", "-connect", f"{domain}:443",
+         "-servername", domain, "-brief"],
+        capture_output=True, text=True, timeout=5,
+        input=b""
+    )
+    return "Verification: OK" in result.stderr
+
+# ─── Installers ──────────────────────────────────────────────────────────────
+
+def install_xray():
+    """Install xray if not present."""
+    if check_binary("xray"):
+        ok("xray already installed")
+        return True
+    info("Installing xray...")
+    result = run(
+        'bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install',
+        check=False
+    )
+    if check_binary("xray"):
+        ok("xray installed successfully")
+        return True
+    fail("xray installation failed")
+    return False
+
+def install_caddy():
+    """Install Caddy if not present."""
+    if check_binary("caddy"):
+        ok("Caddy already installed")
+        return True
+    info("Installing Caddy...")
+    run("mkdir -p /etc/caddy", check=False)
+    result = run(
+        'curl -o /usr/bin/caddy -L "https://caddyserver.com/api/download?os=linux&arch=amd64" && chmod +x /usr/bin/caddy',
+        check=False
+    )
+    if check_binary("caddy"):
+        ok("Caddy installed successfully")
+        return True
+    fail("Caddy installation failed")
+    return False
+
+def install_netfilter_persistent():
+    """Install netfilter-persistent for iptables persistence."""
+    result = subprocess.run(
+        ["dpkg", "-s", "netfilter-persistent"],
+        capture_output=True
+    )
+    if result.returncode == 0:
+        ok("netfilter-persistent already installed")
+        return
+    info("Installing netfilter-persistent...")
+    run("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq netfilter-persistent iptables-persistent", check=False)
+    ok("netfilter-persistent installed")
+
+# ─── iptables Management ─────────────────────────────────────────────────────
+
+def add_dnat_rule(main_ip, port):
+    """Add DNAT + FORWARD + MASQUERADE for a port."""
+    run(f"iptables -t nat -A PREROUTING -p tcp --dport {port} -j DNAT --to-destination {main_ip}:{port}", check=False)
+    run(f"iptables -A FORWARD -p tcp -d {main_ip} --dport {port} -j ACCEPT", check=False)
+    run(f"iptables -A FORWARD -p tcp -s {main_ip} --sport {port} -j ACCEPT", check=False)
+    run(f"iptables -t nat -A POSTROUTING -p tcp -d {main_ip} --dport {port} -j MASQUERADE", check=False)
+
+def remove_dnat_rule(main_ip, port):
+    """Remove DNAT + FORWARD + MASQUERADE for a port."""
+    run(f"iptables -t nat -D PREROUTING -p tcp --dport {port} -j DNAT --to-destination {main_ip}:{port}", check=False)
+    run(f"iptables -D FORWARD -p tcp -d {main_ip} --dport {port} -j ACCEPT", check=False)
+    run(f"iptables -D FORWARD -p tcp -s {main_ip} --sport {port} -j ACCEPT", check=False)
+    run(f"iptables -t nat -D POSTROUTING -p tcp -d {main_ip} --dport {port} -j MASQUERADE", check=False)
+
+def save_iptables():
+    """Persist iptables rules."""
+    run("netfilter-persistent save", check=False)
+
+def rule_exists(port):
+    """Check if a DNAT rule exists for a port."""
+    result = run(f"iptables -t nat -L PREROUTING -n | grep 'dpt:{port}'", capture=True, check=False)
+    return result and f"dpt:{port}" in result
+
+# ─── xray Management ─────────────────────────────────────────────────────────
+
+def generate_xray_config(config):
+    """Generate xray config from saved configuration."""
+    inbounds = []
+    outbounds = []
+    routing_rules = [
+        {
+            "type": "field",
+            "outboundTag": "direct",
+            "ip": ["geoip:private"]
+        }
+    ]
+
+    for i, vless in enumerate(config["vless_proxies"]):
+        tag_in = f"vless-in-{i}"
+        tag_out = f"vless-out-{i}"
+
+        inbounds.append({
+            "listen": "127.0.0.1",
+            "port": vless["local_port"],
+            "protocol": "vless",
+            "settings": {
+                "clients": [{"id": vless["uuid"]}],
+                "decryption": "none"
+            },
+            "streamSettings": {
+                "network": "ws",
+                "wsSettings": {"path": vless["ws_path"]}
+            },
+            "tag": tag_in
+        })
+
+        outbounds.append({
+            "protocol": "socks",
+            "settings": {
+                "servers": [{
+                    "address": config["main_vps_ip"],
+                    "port": vless["socks_port"]
+                }]
+            },
+            "tag": tag_out
+        })
+
+        routing_rules.append({
+            "type": "field",
+            "inboundTag": [tag_in],
+            "outboundTag": tag_out
+        })
+
+    outbounds.append({
+        "protocol": "freedom",
+        "tag": "direct"
+    })
+
+    xray_config = {
+        "log": {"loglevel": "warning"},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "rules": routing_rules
+        }
+    }
+
+    return xray_config
+
+def write_xray_config(config):
+    """Write xray config to disk and restart."""
+    xray_config = generate_xray_config(config)
+    with open(XRAY_CONFIG, "w") as f:
+        json.dump(xray_config, f, indent=2)
+    run("systemctl restart xray", check=False)
+
+# ─── Caddy Management ────────────────────────────────────────────────────────
+
+def generate_caddyfile(config):
+    """Generate Caddyfile from saved configuration."""
+    domain = config["domain"]
+    main_ip = config["main_vps_ip"]
+
+    lines = []
+
+    # VLESS WebSocket block
+    lines.append(f"{domain} {{")
+    for vless in config["vless_proxies"]:
+        lines.append(f"    handle {vless['ws_path']} {{")
+        lines.append(f"        reverse_proxy localhost:{vless['local_port']}")
+        lines.append(f"    }}")
+        lines.append("")
+    lines.append('    respond "Not Found" 404')
+    lines.append("}")
+    lines.append("")
+
+    # Catch-all for port 80 (Cloudflare → ReyAR or other services)
+    lines.append(":80 {")
+    lines.append(f"    reverse_proxy https://{main_ip} {{")
+    lines.append("        transport http {")
+    lines.append("            tls")
+    lines.append("            tls_insecure_skip_verify")
+    lines.append("        }")
+    lines.append("        header_up Host {host}")
+    lines.append("        header_up X-Real-IP {remote_host}")
+    lines.append("        header_up X-Forwarded-Proto https")
+    lines.append("    }")
+    lines.append("}")
+
+    return "\n".join(lines)
+
+def write_caddy_config(config):
+    """Write Caddyfile and reload Caddy."""
+    caddyfile = generate_caddyfile(config)
+    with open(CADDY_CONFIG, "w") as f:
+        f.write(caddyfile)
+    run("caddy validate --config /etc/caddy/Caddyfile", check=False)
+    run("systemctl reload caddy || caddy reload --config /etc/caddy/Caddyfile", check=False)
+
+# ─── Caddy Service ───────────────────────────────────────────────────────────
+
+CADDY_SERVICE = """\
+[Unit]
+Description=Caddy
+Documentation=https://caddyserver.com/docs/
+After=network.target network-online.target
+Requires=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/caddy run --environ --config /etc/caddy/Caddyfile
+ExecReload=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force
+TimeoutStopSec=5s
+LimitNOFILE=1048576
+LimitNPROC=512
+PrivateTmp=true
+ProtectSystem=full
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+def install_caddy_service():
+    """Install Caddy systemd service."""
+    service_path = Path("/etc/systemd/system/caddy.service")
+    if not service_path.exists():
+        with open(service_path, "w") as f:
+            f.write(CADDY_SERVICE)
+        run("systemctl daemon-reload", check=False)
+        run("systemctl enable caddy", check=False)
+
+# ─── Commands ────────────────────────────────────────────────────────────────
+
+def cmd_show(args):
+    """Show all tunnels, links, and client configs in a management view."""
+    config = load_config()
+    if not config.get("main_vps_ip"):
+        fail("No configuration found. Run 'bridge-setup init' first.")
+        return
+
+    bridge_ip = get_bridge_ip()
+    domain = config.get("domain", "your-domain.com")
+    main_ip = config.get("main_vps_ip", "N/A")
+
+    print(f"""
+{Colors.BOLD}╔══════════════════════════════════════════════════════════════════╗
+║                    Bridge VPS Management Panel                    ║
+╚══════════════════════════════════════════════════════════════════╝{Colors.END}
+
+{Colors.BOLD}  Infrastructure{Colors.END}
+  ┌─────────────────────────────────────────────────────────────┐
+  │  Bridge VPS (Arvan Cloud):  {bridge_ip:<35}│
+  │  Main VPS (OVH):            {main_ip:<35}│
+  │  Domain:                    {domain:<35}│
+  │  Cloudflare SSL:            Flexible                         │
+  │  DNS Record:                {domain.split('.')[0]} → {bridge_ip} (grey cloud){' ' * max(0, 25 - len(domain.split('.')[0]) - len(bridge_ip))}│
+  └─────────────────────────────────────────────────────────────┘
+""")
+
+    # ── Services Status ──
+    print(f"  {Colors.BOLD}Services{Colors.END}")
+    print(f"  ┌─────────────────────────────────────────────────────────────┐")
+    for name, desc in [("xray", "VLESS proxy"), ("caddy", "TLS + WebSocket reverse proxy")]:
+        status = f"{Colors.OK}● running{Colors.END}" if check_service(name) else f"{Colors.FAIL}● stopped{Colors.END}"
+        print(f"  │  {desc:<30} {status:<35}│")
+    print(f"  └─────────────────────────────────────────────────────────────┘")
+    print()
+
+    # ── Ports ──
+    print(f"  {Colors.BOLD}Listening Ports{Colors.END}")
+    print(f"  ┌─────────────────────────────────────────────────────────────┐")
+    ports_info = [
+        ("80", "Caddy HTTP (Cloudflare → ReyAR)"),
+        ("443", "Caddy HTTPS (VLESS WebSocket)"),
+        ("10001", "xray VLESS London (localhost)"),
+    ]
+    if len(config.get("vless_proxies", [])) > 1:
+        ports_info.append(("10002", "xray VLESS Canada (localhost)"))
+
+    for port, desc in ports_info:
+        listening = f"{Colors.OK}●{Colors.END}" if check_port(int(port)) else f"{Colors.FAIL}●{Colors.END}"
+        print(f"  │  {listening} :{port:<8} {desc:<47}│")
+    print(f"  └─────────────────────────────────────────────────────────────┘")
+    print()
+
+    # ── Forwarded Ports (DNAT) ──
+    if config.get("forward_ports"):
+        print(f"  {Colors.BOLD}Forwarded Ports (Bridge → Main VPS){Colors.END}")
+        print(f"  ┌─────────────────────────────────────────────────────────────┐")
+        print(f"  │  {'Port':<10} {'Destination':<25} {'Status':<22}│")
+        print(f"  │  {'─'*10} {'─'*25} {'─'*22}│")
+        for port in config["forward_ports"]:
+            status = f"{Colors.OK}active{Colors.END}" if rule_exists(port) else f"{Colors.FAIL}missing{Colors.END}"
+            print(f"  │  {port:<10} {main_ip}:{port:<20} {status:<34}│")
+        print(f"  └─────────────────────────────────────────────────────────────┘")
+        print()
+
+    # ── VLESS Proxies ──
+    if config.get("vless_proxies"):
+        print(f"  {Colors.BOLD}VLESS Proxies (v2rayNG / Nekobox / Hiddify){Colors.END}")
+        for i, vless in enumerate(config["vless_proxies"]):
+            label = vless.get("label", f"Tunnel {i+1}")
+            socks_port = vless.get("socks_port", 1111)
+            ws_path = vless["ws_path"]
+            uuid = vless["uuid"]
+
+            link = f"vless://{uuid}@{bridge_ip}:443?type=ws&security=tls&sni={domain}&fp=chrome&path={ws_path.replace('/', '%2F')}#VLESS-{label}"
+
+            print(f"  ┌─── {label} ───────────────────────────────────────────┐")
+            print(f"  │  Address:      {bridge_ip:<45}│")
+            print(f"  │  Port:         443                                         │")
+            print(f"  │  UUID:         {uuid:<45}│")
+            print(f"  │  Network:      ws                                          │")
+            print(f"  │  WS Path:      {ws_path:<45}│")
+            print(f"  │  TLS:          tls                                         │")
+            print(f"  │  SNI:          {domain:<45}│")
+            print(f"  │  Fingerprint:  chrome                                       │")
+            print(f"  │  Outbound:     SOCKS5 → {main_ip}:{socks_port}{' ' * max(0, 33 - len(main_ip) - len(str(socks_port)))}│")
+            print(f"  │                                                              │")
+            print(f"  │  {Colors.BOLD}VLESS Link:{Colors.END}                                             │")
+
+            # Wrap long link
+            link_lines = textwrap.wrap(link, width=60)
+            for j, line in enumerate(link_lines):
+                print(f"  │  {line:<60}│")
+            print(f"  └──────────────────────────────────────────────────────────┘")
+            print()
+
+    # ── MTProto Proxies ──
+    # Check for MTProto ports in forwarded ports
+    mtproto_ports = []
+    for port in config.get("forward_ports", []):
+        # Heuristic: ports 18888+ are likely MTProto
+        if port >= 18888:
+            mtproto_ports.append(port)
+
+    # Also check config
+    for mt in config.get("mtproto_proxies", []):
+        if mt["port"] not in mtproto_ports:
+            mtproto_ports.append(mt["port"])
+
+    if mtproto_ports:
+        print(f"  {Colors.BOLD}MTProto Proxies (Telegram){Colors.END}")
+        print(f"  ┌─────────────────────────────────────────────────────────────┐")
+        print(f"  │  Get links from Main VPS:                                   │")
+        print(f"  │  ssh root@{main_ip} 'journalctl -u mtproto-proxy --no-pager | grep tg://proxy'{''}│")
+        print(f"  │                                                              │")
+        print(f"  │  {Colors.DIM}Replace EXIT_IP in links with Bridge IP: {bridge_ip}{Colors.END}{' ' * max(0, 10 - len(bridge_ip))}│")
+        print(f"  │                                                              │")
+        print(f"  │  {Colors.BOLD}Quick Links (Classic mode — works with ALL Telegram):{Colors.END}      │")
+        print(f"  │                                                              │")
+        for port in mtproto_ports:
+            label = "London" if port in (18888, 18889) else "Canada"
+            # We can't construct the link without the secret, so show the command
+            padding = ' ' * max(0, 20 - len(str(port)))
+            print(f"  │  Port {port} ({label}):                                          │")
+            print(f"  │    ssh root@{main_ip} 'journalctl -u mtproto* --no-pager   │")
+            grep_cmd = f"grep tg://proxy | grep port={port}"
+            print(f"  │      | {grep_cmd}'{padding}│")
+        print(f"  └─────────────────────────────────────────────────────────────┘")
+        print()
+
+    # ── Other Proxies ──
+    print(f"  {Colors.BOLD}Other Proxies (on Bridge VPS){Colors.END}")
+    print(f"  ┌─────────────────────────────────────────────────────────────┐")
+    other = [
+        ("HTTPS Proxy (gost)", f"{bridge_ip}:2087", "TLS-wrapped HTTP CONNECT"),
+        ("SOCKS5+TLS (gost)", f"{bridge_ip}:4444", "TLS-wrapped SOCKS5"),
+    ]
+    for name, addr, desc in other:
+        print(f"  │  {name:<25} {addr:<20}                            │")
+        print(f"  │  {Colors.DIM}{desc:<55}{Colors.END}    │")
+    print(f"  └─────────────────────────────────────────────────────────────┘")
+    print()
+
+    # ── Cloudflare Reminder ──
+    print(f"  {Colors.BOLD}Cloudflare DNS{Colors.END}")
+    print(f"  ┌─────────────────────────────────────────────────────────────┐")
+    print(f"  │  {domain.split('.')[0]:<10} A → {bridge_ip:<20} {Colors.WARN}DNS only (grey cloud){Colors.END}   │")
+    print(f"  │  {'@':<10} A → {config.get('main_vps_ip', 'MAIN_VPS_IP'):<20} Proxied (orange cloud)      │")
+    print(f"  │  SSL/TLS mode: {Colors.WARN}Flexible{Colors.END} (not Full/Strict!)                 │")
+    print(f"  └─────────────────────────────────────────────────────────────┘")
+    print()
+
+    # ── File Locations ──
+    print(f"  {Colors.BOLD}Config Files{Colors.END}")
+    print(f"  ┌─────────────────────────────────────────────────────────────┐")
+    print(f"  │  /etc/bridge-setup/config.json   Tool config                │")
+    print(f"  │  /usr/local/etc/xray/config.json xray config                │")
+    print(f"  │  /etc/caddy/Caddyfile            Caddy config               │")
+    print(f"  └─────────────────────────────────────────────────────────────┘")
+    print()
+
+    # ── Quick Commands ──
+    print(f"  {Colors.BOLD}Management Commands{Colors.END}")
+    print(f"  ┌─────────────────────────────────────────────────────────────┐")
+    print(f"  │  bridge-setup show        This view                         │")
+    print(f"  │  bridge-setup status      Service health check              │")
+    print(f"  │  bridge-setup add-vless   Add Canada/other tunnel           │")
+    print(f"  │  bridge-setup add-mtproto Add MTProto proxy                 │")
+    print(f"  │  bridge-setup remove      Remove a proxy                    │")
+    print(f"  │  bridge-setup fix         Auto-diagnose and repair          │")
+    print(f"  └─────────────────────────────────────────────────────────────┘")
+    print()
+
+
+def cmd_init(args):
+    """Interactive setup wizard."""
+    print(f"""
+{Colors.BOLD}╔══════════════════════════════════════════════════════════╗
+║          Iran Bridge VPS Setup — Interactive Wizard      ║
+╚══════════════════════════════════════════════════════════╝{Colors.END}
+
+This wizard will set up your Bridge VPS as a relay between
+Iranian clients and your Main VPS.
+
+{Colors.DIM}Architecture:
+  [Phone] → [Bridge VPS] → [Main VPS] → [Exit Server] → Internet{Colors.END}
+""")
+
+    config = load_config()
+
+    # ── Step 1: Main VPS ──
+    header("Step 1: Main VPS Details")
+    info("Your Main VPS is in Europe, running haproxy + paqet + MTProto.")
+    print()
+
+    config["main_vps_ip"] = ask("Main VPS IP address", config.get("main_vps_ip"), validate_ip)
+    main_ip = config["main_vps_ip"]
+
+    # Test connectivity
+    info("Testing connectivity to Main VPS...")
+    result = run(f"timeout 5 nc -zv {main_ip} 22", capture=True, check=False)
+    if result and "succeeded" in result:
+        ok(f"Main VPS {main_ip} is reachable")
+    else:
+        warn(f"Cannot reach Main VPS {main_ip}:22 — check firewall/network")
+
+    # ── Step 2: Ports ──
+    header("Step 2: Ports to Forward")
+    info("These are ports on your Main VPS that clients need to reach.")
+    info("Common ports: 1111 (SOCKS5), 3333 (SOCKS5 Canada), 18888+ (MTProto)")
+    print()
+
+    ports_str = ask(
+        "Ports to forward (comma-separated)",
+        ",".join(str(p) for p in config.get("forward_ports", [1111, 3333, 18888]))
+    )
+    config["forward_ports"] = [int(p.strip()) for p in ports_str.split(",")]
+
+    # ── Step 3: MTProto ──
+    header("Step 3: MTProto Proxies")
+    info("MTProto proxies run on the Main VPS. The bridge just forwards ports.")
+    info("If you already have MTProto on the Main VPS, just add the port above.")
+    print()
+
+    if ask_yn("Do you want to add a new MTProto proxy on the Main VPS?"):
+        mtproto_port = ask_int("MTProto port", 18889, 1024, 65535)
+        mtproto_tunnel = ask("Tunnel to use (London=1111, Canada=3333)", "1111")
+        info(f"Run these commands on your Main VPS to create the MTProto proxy:")
+        print()
+        print(f"    # On Main VPS ({main_ip}):")
+        print(f"    SECRET=$(openssl rand -hex 16)")
+        print(f"    cat > /tmp/mtprotoproxy-alex/config-{mtproto_port}.py << 'PYEOF'")
+        print(f"    PORT = {mtproto_port}")
+        print(f"    USERS = {{\"tg\": \"$SECRET\"}}")
+        modes = '{"classic": True, "secure": True, "tls": True}'
+        print(f"    MODES = {modes}")
+        print(f"    TLS_DOMAIN = \"www.google.com\"")
+        print(f"    PYEOF")
+        print()
+        print(f"    # Create proxychains config pointing to SOCKS5:{mtproto_tunnel}")
+        print(f"    # Create systemd service and start it")
+        print(f"    # Then get links: journalctl -u mtproto | grep 'tg://proxy'")
+        print()
+        info("After setting up MTProto on Main VPS, the port will be forwarded automatically.")
+
+    # ── Step 4: Domain ──
+    header("Step 4: Domain & Cloudflare")
+    info("You need a domain managed through Cloudflare (free plan works).")
+    info("A subdomain (e.g., vpn.example.com) will be used for the VLESS proxy.")
+    print()
+
+    config["domain"] = ask("Your domain (e.g., vpn.example.com)", config.get("domain"), validate_domain)
+    domain = config["domain"]
+
+    # ── Step 5: Cloudflare instructions ──
+    header("Step 5: Cloudflare DNS Setup")
+    info("Set these DNS records in Cloudflare:")
+    print()
+    print(f"    {Colors.BOLD}Type: A | Name: {domain.split('.')[0]} | Content: {get_bridge_ip()} | Proxy: DNS only (grey cloud){Colors.END}")
+    print()
+    warn(f"{Colors.BOLD}CRITICAL: The subdomain MUST be grey cloud (DNS only)!{Colors.END}")
+    warn("Orange cloud = Cloudflare IPs (blocked from Iran).")
+    warn("Grey cloud = Your Bridge VPS IP (unblocked, Arvan Cloud).")
+    print()
+    info("Set Cloudflare SSL/TLS mode to Flexible (not Full/Strict).")
+    print()
+
+    if not ask_yn("Have you set up the DNS record?", default=False):
+        warn("Please set up the DNS record first, then run this wizard again.")
+        save_config(config)
+        return
+
+    # ── Step 6: Enable IP forwarding ──
+    header("Step 6: System Configuration")
+
+    info("Enabling IP forwarding...")
+    run("echo 'net.ipv4.ip_forward = 1' >> /etc/sysctl.conf", check=False)
+    run("sysctl -p", check=False)
+    ok("IP forwarding enabled")
+
+    # ── Step 7: Install software ──
+    header("Step 7: Installing Software")
+
+    info("Updating package list...")
+    run("apt-get update -qq", check=False)
+
+    install_xray()
+    install_caddy()
+    install_netfilter_persistent()
+
+    # ── Step 8: iptables DNAT ──
+    header("Step 8: Setting Up Port Forwarding")
+
+    for port in config["forward_ports"]:
+        if rule_exists(port):
+            ok(f"Port {port} already forwarded")
+        else:
+            info(f"Forwarding port {port} → {main_ip}:{port}")
+            add_dnat_rule(main_ip, port)
+
+    save_iptables()
+    ok("iptables rules saved")
+
+    # ── Step 9: VLESS proxy ──
+    header("Step 9: VLESS Proxy Setup")
+
+    if not config.get("vless_proxies"):
+        config["vless_proxies"] = []
+
+    vless_uuid = run("xray uuid", capture=True, check=False)
+    if not vless_uuid:
+        vless_uuid = secrets.token_hex(16)
+        vless_uuid = f"{vless_uuid[:8]}-{vless_uuid[8:12]}-{vless_uuid[12:16]}-{vless_uuid[16:20]}-{vless_uuid[20:]}"
+
+    ws_path = f"/{secrets.token_hex(8)}"
+    local_port = 10001 + len(config["vless_proxies"])
+    socks_port = ask("SOCKS5 port on Main VPS for VLESS outbound", "1111")
+
+    vless_config = {
+        "uuid": vless_uuid,
+        "ws_path": ws_path,
+        "local_port": local_port,
+        "socks_port": int(socks_port),
+        "label": "London"
+    }
+    config["vless_proxies"].append(vless_config)
+
+    # Write xray config
+    info("Writing xray configuration...")
+    write_xray_config(config)
+    ok("xray configured and restarted")
+
+    # Install Caddy service
+    info("Configuring Caddy...")
+    install_caddy_service()
+    write_caddy_config(config)
+
+    # Start Caddy
+    run("systemctl start caddy", check=False)
+    ok("Caddy configured and started")
+
+    # Wait for cert
+    info("Waiting for Let's Encrypt certificate...")
+    import time
+    time.sleep(5)
+
+    # ── Step 10: Save & Summary ──
+    header("Step 10: Saving Configuration")
+    save_config(config)
+    ok(f"Configuration saved to {CONFIG_FILE}")
+
+    # ── Summary ──
+    print(f"""
+{Colors.BOLD}╔══════════════════════════════════════════════════════════╗
+║                    Setup Complete!                        ║
+╚══════════════════════════════════════════════════════════╝{Colors.END}
+""")
+
+    print_summary(config)
+
+
+def cmd_add_vless(args):
+    """Add a new VLESS tunnel."""
+    config = load_config()
+    if not config.get("main_vps_ip"):
+        fail("No configuration found. Run 'bridge-setup init' first.")
+        return
+
+    header("Add New VLESS Tunnel")
+
+    label = ask("Label (e.g., Canada, London, Tokyo)", "Canada")
+    socks_port = ask_int("SOCKS5 port on Main VPS", 3333, 1, 65535)
+
+    ws_path = f"/{secrets.token_hex(8)}"
+    local_port = 10001 + len(config["vless_proxies"])
+
+    vless_config = {
+        "uuid": run("xray uuid", capture=True) or secrets.token_hex(16),
+        "ws_path": ws_path,
+        "local_port": local_port,
+        "socks_port": socks_port,
+        "label": label
+    }
+
+    config["vless_proxies"].append(vless_config)
+    save_config(config)
+
+    write_xray_config(config)
+    write_caddy_config(config)
+
+    ok(f"VLESS tunnel '{label}' added")
+
+    # Print client config
+    bridge_ip = get_bridge_ip()
+    domain = config["domain"]
+    link = f"vless://{vless_config['uuid']}@{bridge_ip}:443?type=ws&security=tls&sni={domain}&fp=chrome&path={ws_path.replace('/', '%2F')}#VLESS-{label}"
+
+    print(f"""
+    {Colors.BOLD}Client Config:{Colors.END}
+    Address:     {bridge_ip}
+    Port:        443
+    UUID:        {vless_config['uuid']}
+    Network:     ws
+    WS Path:     {ws_path}
+    TLS:         tls
+    SNI:         {domain}
+    Fingerprint: chrome
+
+    {Colors.BOLD}VLESS Link:{Colors.END}
+    {link}
+""")
+
+
+def cmd_add_mtproto(args):
+    """Show instructions for adding MTProto on Main VPS."""
+    config = load_config()
+    if not config.get("main_vps_ip"):
+        fail("No configuration found. Run 'bridge-setup init' first.")
+        return
+
+    header("Add New MTProto Proxy")
+
+    port = ask_int("Port for new MTProto", 18890, 1024, 65535)
+    socks_port = ask("SOCKS5 tunnel (1111=London, 3333=Canada)", "1111")
+    label = ask("Label", f"MTProto-{port}")
+
+    main_ip = config["main_vps_ip"]
+
+    # Add DNAT rule
+    info(f"Adding iptables DNAT for port {port}...")
+    add_dnat_rule(main_ip, port)
+    save_iptables()
+    ok(f"Port {port} forwarded to {main_ip}:{port}")
+
+    # Add to config
+    if "mtproto_proxies" not in config:
+        config["mtproto_proxies"] = []
+
+    config["mtproto_proxies"].append({
+        "port": port,
+        "socks_port": int(socks_port),
+        "label": label
+    })
+    save_config(config)
+
+    # Print Main VPS setup instructions
+    print(f"""
+    {Colors.BOLD}Now run these commands on your Main VPS ({main_ip}):{Colors.END}
+
+    # Generate secret
+    SECRET=$(openssl rand -hex 16)
+    echo "Secret: $SECRET"
+
+    # Create config
+    cat > /tmp/mtprotoproxy-alex/config-{port}.py << 'PYEOF'
+    PORT = {port}
+    USERS = {{"tg": "$SECRET"}}
+    MODES = {{"classic": True, "secure": True, "tls": True}}
+    TLS_DOMAIN = "www.google.com"
+    PYEOF
+
+    # Create proxychains config
+    cat > /tmp/proxychains-mtproto-{port}.conf << 'PCEOF'
+    strict_chain
+    proxy_dns
+    tcp_read_time_out 15000
+    tcp_connect_time_out 8000
+
+    [ProxyList]
+    socks5 127.0.0.1 {socks_port}
+    PCEOF
+
+    # Create systemd service
+    cat > /etc/systemd/system/mtproto-{port}.service << 'SVCEOF'
+    [Unit]
+    Description=MTProto Proxy on port {port}
+    After=network.target
+
+    [Service]
+    Type=simple
+    WorkingDirectory=/tmp/mtprotoproxy-alex
+    Environment="LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libproxychains.so.4"
+    Environment="PROXYCHAINS_CONF_FILE=/tmp/proxychains-mtproto-{port}.conf"
+    ExecStart=/usr/bin/python3 /tmp/mtprotoproxy-alex/mtprotoproxy.py /tmp/mtprotoproxy-alex/config-{port}.py
+    Restart=always
+    RestartSec=3
+
+    [Install]
+    WantedBy=multi-user.target
+    SVCEOF
+
+    # Enable and start
+    systemctl daemon-reload
+    systemctl enable mtproto-{port}
+    systemctl start mtproto-{port}
+
+    # Get links (replace EXIT_IP with your Bridge IP)
+    journalctl -u mtproto-{port} --no-pager | grep "tg://proxy"
+""")
+
+
+def cmd_list(args):
+    """List all configured proxies."""
+    config = load_config()
+    if not config.get("main_vps_ip"):
+        fail("No configuration found. Run 'bridge-setup init' first.")
+        return
+
+    bridge_ip = get_bridge_ip()
+    domain = config.get("domain", "N/A")
+
+    print(f"""
+{Colors.BOLD}╔══════════════════════════════════════════════════════════╗
+║                    Configured Proxies                     ║
+╚══════════════════════════════════════════════════════════╝{Colors.END}
+
+  Main VPS:   {config['main_vps_ip']}
+  Bridge IP:  {bridge_ip}
+  Domain:     {domain}
+""")
+
+    # Forwarded ports
+    if config.get("forward_ports"):
+        header("Forwarded Ports (DNAT)")
+        for port in config["forward_ports"]:
+            status = "✓" if rule_exists(port) else "✗"
+            print(f"    {status}  Bridge:{port} → {config['main_vps_ip']}:{port}")
+        print()
+
+    # VLESS proxies
+    if config.get("vless_proxies"):
+        header("VLESS Proxies")
+        for vless in config["vless_proxies"]:
+            label = vless.get("label", "Unknown")
+            link = f"vless://{vless['uuid']}@{bridge_ip}:443?type=ws&security=tls&sni={domain}&fp=chrome&path={vless['ws_path'].replace('/', '%2F')}#VLESS-{label}"
+            print(f"    {label}:")
+            print(f"      Path:    {vless['ws_path']}")
+            print(f"      SOCKS5:  {config['main_vps_ip']}:{vless['socks_port']}")
+            print(f"      Link:    {link}")
+            print()
+
+    # MTProto proxies
+    if config.get("mtproto_proxies"):
+        header("MTProto Proxies")
+        for mt in config["mtproto_proxies"]:
+            label = mt.get("label", f"Port {mt['port']}")
+            mt_port = mt['port']
+            mt_socks = mt['socks_port']
+            print(f"    {label}:")
+            print(f"      Port:    Bridge:{mt_port} → {config['main_vps_ip']}:{mt_port}")
+            print(f"      Tunnel:  SOCKS5:{mt_socks}")
+            print(f"      Note:    Get link from Main VPS logs:")
+            print(f"               ssh {config['main_vps_ip']} 'journalctl -u mtproto-{mt_port} --no-pager | grep tg://proxy'")
+            print()
+
+
+def cmd_status(args):
+    """Check status of all services."""
+    config = load_config()
+
+    print(f"""
+{Colors.BOLD}╔══════════════════════════════════════════════════════════╗
+║                     Service Status                        ║
+╚══════════════════════════════════════════════════════════╝{Colors.END}
+""")
+
+    # System checks
+    header("System")
+    ip_fwd = run("sysctl -n net.ipv4.ip_forward", capture=True)
+    ok(f"IP forwarding: {ip_fwd}") if ip_fwd == "1" else fail("IP forwarding disabled!")
+
+    # Services
+    header("Services")
+    for name in ["xray", "caddy"]:
+        if check_service(name):
+            ok(f"{name}: running")
+        else:
+            fail(f"{name}: NOT running")
+
+    # Ports
+    header("Listening Ports")
+    for name, port in [("xray WS", 10001), ("Caddy HTTP", 80), ("Caddy HTTPS", 443)]:
+        if check_port(port):
+            ok(f"Port {port}: listening ({name})")
+        else:
+            fail(f"Port {port}: NOT listening ({name})")
+
+    # Forwarded ports
+    if config.get("forward_ports"):
+        header("Port Forwarding (DNAT)")
+        main_ip = config.get("main_vps_ip", "?")
+        for port in config["forward_ports"]:
+            if rule_exists(port):
+                ok(f"Port {port} → {main_ip}:{port}")
+            else:
+                fail(f"Port {port}: DNAT rule missing!")
+
+    # TLS cert
+    if config.get("domain"):
+        header("TLS Certificate")
+        domain = config["domain"]
+        if check_caddy_cert(domain):
+            ok(f"{domain}: valid Let's Encrypt cert")
+        else:
+            warn(f"{domain}: cert not valid or not yet issued")
+
+    # Connectivity
+    if config.get("main_vps_ip"):
+        header("Connectivity")
+        main_ip = config["main_vps_ip"]
+        result = run(f"timeout 3 nc -zv {main_ip} 1111", capture=True, check=False)
+        if result and "succeeded" in result:
+            ok(f"Main VPS {main_ip}:1111 reachable")
+        else:
+            fail(f"Main VPS {main_ip}:1111 NOT reachable")
+
+
+def cmd_remove(args):
+    """Remove a proxy."""
+    config = load_config()
+    if not config.get("main_vps_ip"):
+        fail("No configuration found.")
+        return
+
+    header("Remove Proxy")
+    print()
+    print("    1) Remove a VLESS tunnel")
+    print("    2) Remove an MTProto proxy (DNAT only)")
+    print()
+
+    choice = ask_int("Choice", 1, 1, 2)
+
+    if choice == 1:
+        if not config.get("vless_proxies"):
+            fail("No VLESS tunnels configured.")
+            return
+
+        for i, v in enumerate(config["vless_proxies"]):
+            print(f"    {i+1}) {v.get('label', 'Unknown')} — path: {v['ws_path']}")
+
+        idx = ask_int("Which to remove?", 1, 1, len(config["vless_proxies"])) - 1
+        removed = config["vless_proxies"].pop(idx)
+        save_config(config)
+        write_xray_config(config)
+        write_caddy_config(config)
+        ok(f"Removed VLESS tunnel '{removed.get('label', 'Unknown')}'")
+
+    elif choice == 2:
+        if not config.get("mtproto_proxies"):
+            fail("No MTProto proxies configured.")
+            return
+
+        for i, m in enumerate(config["mtproto_proxies"]):
+            m_port = m['port']
+            m_label = m.get('label', f'Port {m_port}')
+            print(f"    {i+1}) {m_label} — port {m_port}")
+
+        idx = ask_int("Which to remove?", 1, 1, len(config["mtproto_proxies"])) - 1
+        removed = config["mtproto_proxies"].pop(idx)
+
+        # Remove DNAT rule
+        remove_dnat_rule(config["main_vps_ip"], removed["port"])
+        save_iptables()
+        save_config(config)
+
+        ok(f"Removed MTProto DNAT for port {removed['port']}")
+        warn(f"Remember to stop the MTProto service on the Main VPS too!")
+
+
+def cmd_fix(args):
+    """Diagnose and fix common issues."""
+    config = load_config()
+
+    print(f"""
+{Colors.BOLD}╔══════════════════════════════════════════════════════════╗
+║                    Diagnosing Issues                      ║
+╚══════════════════════════════════════════════════════════╝{Colors.END}
+""")
+
+    issues_found = 0
+
+    # Check IP forwarding
+    ip_fwd = run("sysctl -n net.ipv4.ip_forward", capture=True)
+    if ip_fwd != "1":
+        fail("IP forwarding is disabled — fixing...")
+        run("echo 'net.ipv4.ip_forward = 1' >> /etc/sysctl.conf", check=False)
+        run("sysctl -p", check=False)
+        ok("IP forwarding enabled")
+        issues_found += 1
+    else:
+        ok("IP forwarding enabled")
+
+    # Check xray
+    if not check_service("xray"):
+        fail("xray is not running — restarting...")
+        run("systemctl restart xray", check=False)
+        issues_found += 1
+    else:
+        ok("xray running")
+
+    # Check Caddy
+    if not check_service("caddy"):
+        fail("Caddy is not running — restarting...")
+        run("systemctl restart caddy", check=False)
+        issues_found += 1
+    else:
+        ok("Caddy running")
+
+    # Check ports
+    for port in [80, 443]:
+        if not check_port(port):
+            fail(f"Port {port} not listening — Caddy may have failed")
+            issues_found += 1
+        else:
+            ok(f"Port {port} listening")
+
+    # Check DNAT rules
+    if config.get("forward_ports") and config.get("main_vps_ip"):
+        for port in config["forward_ports"]:
+            if not rule_exists(port):
+                fail(f"DNAT rule for port {port} missing — re-adding...")
+                add_dnat_rule(config["main_vps_ip"], port)
+                issues_found += 1
+            else:
+                ok(f"DNAT rule for port {port} exists")
+        save_iptables()
+
+    # Check Caddy config
+    if CADDY_CONFIG.exists():
+        result = run("caddy validate --config /etc/caddy/Caddyfile", capture=True, check=False)
+        if result and "Valid" in result:
+            ok("Caddyfile valid")
+        else:
+            fail("Caddyfile invalid — regenerating...")
+            if config.get("domain"):
+                write_caddy_config(config)
+                issues_found += 1
+    else:
+        fail("Caddyfile missing!")
+        issues_found += 1
+
+    print()
+    if issues_found == 0:
+        ok("No issues found!")
+    else:
+        info(f"Fixed {issues_found} issue(s). Run 'bridge-setup status' to verify.")
+
+
+# ─── Helpers ─────────────────────────────────────────────────────────────────
+
+def get_bridge_ip():
+    """Get the bridge VPS public IP."""
+    result = run("curl -s --connect-timeout 3 https://api.ipify.org", capture=True, check=False)
+    if result and validate_ip(result) is None:
+        return result
+    result = run("curl -s --connect-timeout 3 https://ifconfig.me", capture=True, check=False)
+    if result and validate_ip(result) is None:
+        return result
+    return "YOUR_BRIDGE_IP"
+
+
+def print_summary(config):
+    """Print setup summary with all client configs."""
+    bridge_ip = get_bridge_ip()
+    domain = config.get("domain", "your-domain.com")
+    main_ip = config.get("main_vps_ip", "YOUR_MAIN_VPS_IP")
+
+    print(f"  {Colors.BOLD}Bridge VPS IP:{Colors.END} {bridge_ip}")
+    print(f"  {Colors.BOLD}Domain:{Colors.END}        {domain}")
+    print(f"  {Colors.BOLD}Main VPS IP:{Colors.END}   {main_ip}")
+    print()
+
+    # VLESS
+    if config.get("vless_proxies"):
+        header("VLESS Proxy — for v2rayNG / Nekobox / Hiddify")
+        for vless in config["vless_proxies"]:
+            label = vless.get("label", "")
+            link = f"vless://{vless['uuid']}@{bridge_ip}:443?type=ws&security=tls&sni={domain}&fp=chrome&path={vless['ws_path'].replace('/', '%2F')}#VLESS-{label}"
+            print(f"""
+    {Colors.BOLD}{label} Tunnel:{Colors.END}
+      Address:     {bridge_ip} (use IP, NOT domain!)
+      Port:        443
+      UUID:        {vless['uuid']}
+      Network:     ws
+      WS Path:     {vless['ws_path']}
+      TLS:         tls
+      SNI:         {domain}
+      Fingerprint: chrome
+
+      Link:
+      {link}""")
+
+    # DNAT ports
+    if config.get("forward_ports"):
+        print()
+        header("Forwarded Ports (MTProto and other services)")
+        for port in config["forward_ports"]:
+            print(f"    Bridge:{port} → {main_ip}:{port}")
+        print()
+        info("Get MTProto links from Main VPS:")
+        print(f"    ssh root@{main_ip} 'journalctl -u mtproto-proxy --no-pager | grep tg://proxy'")
+        info("Replace EXIT_IP in the links with Bridge IP: " + bridge_ip)
+
+    # Cloudflare reminder
+    print()
+    header("Cloudflare DNS Reminders")
+    print(f"    {domain}: A → {bridge_ip} | {Colors.WARN}Grey cloud (DNS only){Colors.END}")
+    print(f"    SSL/TLS mode: {Colors.WARN}Flexible{Colors.END}")
+
+
+# ─── Main ────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Iran Bridge VPS Setup Tool",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=textwrap.dedent("""
+        Commands:
+          init          Interactive setup wizard
+          show          Show all tunnels, links, and configs
+          status        Check all services
+          list          List configured proxies
+          add-vless     Add a new VLESS tunnel
+          add-mtproto   Add MTProto proxy (prints Main VPS instructions)
+          remove        Remove a proxy
+          fix           Diagnose and fix issues
+        """)
+    )
+
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("init", help="Interactive setup wizard")
+    sub.add_parser("show", help="Show all tunnels, links, and configs")
+    sub.add_parser("status", help="Check service status")
+    sub.add_parser("list", help="List configured proxies")
+    sub.add_parser("add-vless", help="Add a new VLESS tunnel")
+    sub.add_parser("add-mtproto", help="Add MTProto proxy")
+    sub.add_parser("remove", help="Remove a proxy")
+    sub.add_parser("fix", help="Diagnose and fix issues")
+
+    args = parser.parse_args()
+
+    if os.geteuid() != 0:
+        print(f"{Colors.FAIL}Error: This tool must be run as root.{Colors.END}")
+        print("Usage: sudo bridge-setup <command>")
+        sys.exit(1)
+
+    commands = {
+        "init": cmd_init,
+        "show": cmd_show,
+        "status": cmd_status,
+        "list": cmd_list,
+        "add-vless": cmd_add_vless,
+        "add-mtproto": cmd_add_mtproto,
+        "remove": cmd_remove,
+        "fix": cmd_fix,
+    }
+
+    if args.command in commands:
+        commands[args.command](args)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

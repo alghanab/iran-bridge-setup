@@ -1,77 +1,166 @@
 # 🇮🇷 Iran Bridge VPS Setup
 
-Automated CLI tool for setting up a **Bridge VPS** that relays internet traffic from Iran through a **Main VPS** to a clean exit server.
+Automated CLI tool for setting up an internet bypass relay for Iran.
 
-## Why?
-
-Iranian ISPs block direct connections to most foreign VPS IPs. This tool sets up a relay:
+## Architecture
 
 ```
-[Iranian Phone] → [Bridge VPS, Iran] → [Main VPS, Europe] → [Exit Server] → Internet
-                     (unblocked IP)       (blocked IP)         (clean IP)
+[Iranian Phone]
+      │
+      ▼  (connects to unblocked Iranian IP)
+[Bridge VPS — inside Iran, unblocked IP]
+      │  (forwards traffic via iptables DNAT)
+      ▼
+[Relay Server — outside Iran, blocked/targeted IP]
+      │  (tunnels traffic via encrypted KCP)
+      ▼
+[Exit Server — clean IP]
+      │
+      ▼
+[Internet — uncensored]
 ```
 
-The Bridge VPS is on **Arvan Cloud** (Iranian provider, unblocked IP). It forwards traffic via iptables DNAT to the Main VPS, which tunnels it out via KCP to a clean exit server.
+### What each server does
 
-## What It Sets Up
+| Server | Location | Role |
+|--------|----------|------|
+| **Bridge VPS** | Inside Iran (Arvan Cloud) | Unblocked IP. Iranian phones connect here. Runs Caddy (TLS) + xray (VLESS). Blind-forwards other ports to Relay Server. |
+| **Relay Server** | Outside Iran (OVH, Hetzner, etc.) | Blocked/targeted IP — cannot be reached directly from Iran. Runs the actual proxy software (MTProto, haproxy, paqet). Tunnels traffic out via KCP. |
+| **Exit Server** | Anywhere (London, Canada, etc.) | Clean IP. Receives KCP tunnel from Relay Server and forwards to the internet. |
 
-| Component | Where | Purpose |
-|-----------|-------|---------|
-| **VLESS + WebSocket** | Bridge VPS | Proxy protocol with TLS (looks like normal HTTPS) |
-| **Caddy** | Bridge VPS | Auto-HTTPS with Let's Encrypt + WebSocket reverse proxy |
-| **xray** | Bridge VPS | VLESS proxy server |
-| **iptables DNAT** | Bridge VPS | Blind port forwarding to Main VPS |
-| **MTProto** | Main VPS (your side) | Telegram-specific proxy |
+### Why this works
 
-## Quick Start
+- Iranian ISPs block direct connections to foreign VPS IPs (like the Relay Server)
+- The Bridge VPS has an Iranian IP (Arvan Cloud) that is NOT blocked
+- Phones connect to the Bridge VPS, which relays to the Relay Server
+- The Relay Server tunnels traffic through encrypted KCP to a clean Exit Server
+- To ISPs, it looks like normal traffic between two Iranian servers
 
-### Prerequisites
+---
 
-- **Main VPS** (OVH/Hetzner in Europe) with:
-  - paqet KCP tunnels running
-  - haproxy on port 1111 (SOCKS5 load balancer)
-  - MTProto proxy on port 18888 (optional)
-- **Bridge VPS** (Arvan Cloud in Iran) — fresh Ubuntu 22/24
-- **Domain** managed through Cloudflare (free plan works)
+## Prerequisites
 
-### Install
+### 1. Relay Server (outside Iran)
+
+You need a VPS outside Iran (e.g., OVH, Hetzner, DigitalOcean) with:
+- Ubuntu 22/24
+- paqet KCP tunnels configured and running
+- haproxy on port 1111 (SOCKS5 load balancer)
+- MTProto proxy on port 18888 (optional, for Telegram)
+- Ports 1111, 3333, 18888+ accessible from the Bridge VPS
+
+### 2. Bridge VPS (inside Iran)
+
+You need a VPS inside Iran (e.g., Arvan Cloud) with:
+- Ubuntu 22/24
+- Fresh install (this tool configures everything)
+- Ports 80, 443, and any proxy ports accessible
+
+### 3. Domain
+
+- Any domain managed through Cloudflare (free plan works)
+- You'll create a subdomain (e.g., `vpn.example.com`) for the VLESS proxy
+
+---
+
+## Setup — Two Parts
+
+This setup has TWO parts because you're configuring TWO different servers.
+
+### Part 1: Relay Server Setup (manual)
+
+The Relay Server needs to be set up manually BEFORE running this tool. This tool only configures the Bridge VPS.
+
+On your Relay Server, you need:
 
 ```bash
-# On the Bridge VPS:
-git clone https://github.com/YOUR_USERNAME/iran-bridge-setup.git
+# 1. Install paqet (KCP tunnel client)
+mkdir -p /root/paqet
+cd /root/paqet
+wget https://github.com/paqet/paqet/releases/latest/download/paqet_linux_amd64
+chmod +x paqet_linux_amd64
+
+# 2. Configure paqet tunnels
+# London tunnel config at /opt/paqctl/config-london.yaml
+# Canada tunnel config at /opt/paqctl/config.yaml
+# (See full guide for config format)
+
+# 3. Start paqet tunnels
+screen -dmS paqet-london ./paqet_linux_amd64 run -c /opt/paqctl/config-london.yaml
+screen -dmS paqet-canada ./paqet_linux_amd64 run -c /opt/paqctl/config.yaml
+
+# 4. Install and configure haproxy
+apt install -y haproxy
+# Configure haproxy to load-balance SOCKS5 on port 1111
+# across paqet backends (ports 41230, 41231, 41232)
+
+# 5. Install MTProto proxy (optional, for Telegram)
+# See full guide for proxychains + mtprotoproxy setup
+
+# 6. Verify everything works
+curl -x socks5h://127.0.0.1:1111 -s https://ifconfig.me
+# Should return your Exit Server IP
+```
+
+**Full Relay Server guide:** See [docs/relay-server-setup.md](docs/relay-server-setup.md) (coming soon)
+
+### Part 2: Bridge VPS Setup (automated)
+
+This tool automates the Bridge VPS configuration.
+
+```bash
+# SSH to your Bridge VPS (inside Iran)
+ssh root@YOUR_BRIDGE_VPS_IP
+
+# Clone this repo
+git clone https://github.com/alghanab/iran-bridge-setup.git
 cd iran-bridge-setup
+
+# Install the tool
 sudo ./install.sh
-```
 
-### Setup
-
-```bash
-# Run the interactive wizard:
+# Run the interactive wizard
 sudo bridge-setup init
 ```
 
-The wizard will:
-1. Ask for your Main VPS IP
-2. Ask which ports to forward
-3. Ask for your domain
-4. Guide you through Cloudflare DNS setup
-5. Install xray, Caddy, and dependencies
-6. Configure iptables DNAT rules
-7. Set up VLESS+WebSocket proxy
-8. Auto-obtain Let's Encrypt TLS certificate
-9. Print all client configs and links
+The wizard will ask you for:
+1. **Relay Server IP** — the blocked/targeted VPS outside Iran
+2. **Ports to forward** — which ports on the Relay Server need to be reachable
+3. **Domain** — your subdomain for the VLESS proxy (e.g., `vpn.example.com`)
+4. **Cloudflare DNS** — guided setup for DNS records
 
-### Other Commands
+Then it automatically:
+- Enables IP forwarding
+- Installs xray and Caddy
+- Configures iptables DNAT rules (Bridge → Relay Server)
+- Sets up VLESS+WebSocket proxy
+- Obtains Let's Encrypt TLS certificate
+- Prints all client configs and Telegram links
+
+---
+
+## After Setup
+
+### Management Commands
+
 ```bash
-bridge-setup show          # Full management view with all links and configs
-bridge-setup init          # Interactive setup wizard
-bridge-setup status        # Check all services
-bridge-setup list          # List configured proxies with links
+bridge-setup show          # Full panel: all tunnels, links, configs
+bridge-setup status        # Health check all services
+bridge-setup list          # List configured proxies
 bridge-setup add-vless     # Add another VLESS tunnel (e.g., Canada)
-bridge-setup add-mtproto   # Add another MTProto proxy
+bridge-setup add-mtproto   # Add MTProto proxy (prints Relay Server commands)
 bridge-setup remove        # Remove a proxy
-bridge-setup fix           # Diagnose and fix common issues
+bridge-setup fix           # Auto-diagnose and repair issues
 ```
+
+### The `show` command displays:
+
+- All VLESS proxy configs with ready-to-use v2rayNG links
+- All MTProto proxy links (Classic + TLS) for Telegram
+- Service status, port forwarding, DNS settings
+- Management commands reference
+
+---
 
 ## Cloudflare DNS Setup
 
@@ -79,12 +168,12 @@ bridge-setup fix           # Diagnose and fix common issues
 
 | Record | Type | Content | Proxy |
 |--------|------|---------|-------|
-| `@` | A | Your Main VPS IP | 🟠 Orange (proxied) |
-| `vpn` | A | Your Bridge VPS IP | ⚪ Grey (DNS only) |
+| `vpn` | A | Bridge VPS IP | ⚪ **Grey cloud (DNS only)** |
+| `@` | A | Relay Server IP | 🟠 Orange cloud (proxied) |
 
 ### Why grey cloud for vpn subdomain?
 
-Cloudflare's IP ranges are **blocked from Iran**. If the vpn subdomain is orange cloud, Iranian clients resolve to Cloudflare IPs and can't connect.
+Cloudflare IP ranges are **blocked from Iran**. If the vpn subdomain is orange cloud, Iranian clients resolve to Cloudflare IPs and can't connect.
 
 With grey cloud, `vpn.yourdomain.com` resolves directly to your Bridge VPS IP (Arvan Cloud, unblocked).
 
@@ -95,13 +184,15 @@ Set to **Flexible** in Cloudflare → SSL/TLS → Overview.
 - **Flexible** = Cloudflare handles TLS with browser, sends HTTP to Bridge:80 ✅
 - **Full** = Cloudflare sends HTTPS to Bridge, but Bridge doesn't have TLS on port 80 ❌
 
+---
+
 ## Client Configuration
 
 ### VLESS (v2rayNG / Nekobox / Hiddify)
 
 | Field | Value |
 |-------|-------|
-| Address | **Your Bridge VPS IP** (NOT the domain!) |
+| Address | **Bridge VPS IP** (NOT the domain!) |
 | Port | 443 |
 | Protocol | VLESS |
 | UUID | (from setup) |
@@ -115,57 +206,15 @@ Set to **Flexible** in Cloudflare → SSL/TLS → Overview.
 
 ### MTProto (Telegram)
 
-Get links from the Main VPS:
+Run `bridge-setup show` to see ready-to-use Telegram links, or get them from the Relay Server:
+
 ```bash
-ssh root@YOUR_MAIN_VPS 'journalctl -u mtproto-proxy --no-pager | grep "tg://proxy"'
+ssh root@YOUR_RELAY_SERVER 'journalctl -u mtproto-proxy --no-pager | grep "tg://proxy"'
 ```
 
 Replace the exit IP in the link with your Bridge VPS IP.
 
-## Architecture Deep Dive
-
-### Traffic Flow
-
-```
-Phone (Iran)
-  │
-  ▼ TLS + WebSocket
-Bridge VPS (Arvan Cloud, Iran)
-  │ Caddy terminates TLS
-  │ xray handles VLESS
-  │
-  ▼ SOCKS5 over TCP
-Main VPS (OVH, Europe)
-  │ haproxy load-balances
-  │ paqet creates KCP tunnel
-  │
-  ▼ KCP (UDP, encrypted)
-Exit Server (London/Canada)
-  │
-  ▼
-Internet
-```
-
-### Why Two VPSes?
-
-- Main VPS IP is blocked by Iranian ISPs
-- Bridge VPS (Arvan Cloud) has an unblocked Iranian IP
-- Bridge acts as a blind relay — it doesn't know what traffic it's forwarding
-- Main VPS runs the actual proxy software
-
-### Why Caddy Instead of Nginx?
-
-Nginx **cannot properly proxy WebSocket connections** for VLESS. It returns 404 or 400 errors. Caddy handles WebSocket reverse proxying correctly out of the box.
-
-Additionally, Caddy auto-provisions real Let's Encrypt TLS certificates. No self-signed certs, no `allowInsecure`, no `pinnedPeerCertSha256` needed.
-
-### Why Not Reality?
-
-xray 26.3.27 has issues with the Reality protocol. The handshake fails consistently. VLESS+WebSocket+TLS via Caddy is more reliable and uses a real certificate.
-
-### Why Not Cloudflare CDN?
-
-Cloudflare IPs are blocked from Iran. Direct connection to the Bridge VPS IP is required.
+---
 
 ## Troubleshooting
 
@@ -184,16 +233,15 @@ Common causes:
 
 ### "Telegram doesn't support this proxy"
 
-Wrong secret format. Get the correct link from Main VPS logs:
-```bash
-ssh root@MAIN_VPS 'journalctl -u mtproto-proxy --no-pager | grep "tg://proxy"'
-```
+Wrong secret format. Get the correct link from `bridge-setup show` or from Relay Server logs.
 
 ### Port forwarding not working
 
 ```bash
 bridge-setup fix      # Re-adds missing DNAT rules
 ```
+
+---
 
 ## File Locations
 
@@ -202,8 +250,8 @@ bridge-setup fix      # Re-adds missing DNAT rules
 | `/etc/bridge-setup/config.json` | Tool configuration |
 | `/usr/local/etc/xray/config.json` | xray configuration |
 | `/etc/caddy/Caddyfile` | Caddy configuration |
-| `/etc/systemd/system/caddy.service` | Caddy systemd service |
-| `/etc/systemd/system/xray.service` | xray systemd service |
+
+---
 
 ## Security Notes
 
@@ -211,7 +259,9 @@ bridge-setup fix      # Re-adds missing DNAT rules
 - TLS is terminated on the Bridge (real Let's Encrypt cert)
 - KCP tunnels are encrypted end-to-end
 - iptables rules are stateless forwarding (no logging)
-- The tool saves config in `/etc/bridge-setup/` — secure this directory
+- No passwords, IPs, or secrets are stored in this repository
+
+---
 
 ## License
 

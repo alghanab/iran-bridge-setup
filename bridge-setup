@@ -5,9 +5,9 @@ Iran Bridge VPS Setup Tool
 Automated setup for VLESS+WebSocket and MTProto proxy relay.
 
 Architecture:
-    [Phone] → [Bridge VPS] → [Main VPS] → [Exit Server] → Internet
+    [Phone] → [Bridge VPS, Iran] → [Relay Server, outside Iran] → [Exit Server] → Internet
 
-The bridge relays traffic via iptables DNAT to the main VPS,
+The bridge relays traffic via iptables DNAT to the Relay Server,
 which tunnels it out via KCP to a clean exit server.
 
 Usage:
@@ -437,7 +437,7 @@ def cmd_show(args):
 {Colors.BOLD}  Infrastructure{Colors.END}
   ┌─────────────────────────────────────────────────────────────┐
   │  Bridge VPS (Arvan Cloud):  {bridge_ip:<35}│
-  │  Main VPS (OVH):            {main_ip:<35}│
+  │  Relay Server (OVH):            {main_ip:<35}│
   │  Domain:                    {domain:<35}│
   │  Cloudflare SSL:            Flexible                         │
   │  DNS Record:                {domain.split('.')[0]} → {bridge_ip} (grey cloud){' ' * max(0, 25 - len(domain.split('.')[0]) - len(bridge_ip))}│
@@ -472,7 +472,7 @@ def cmd_show(args):
 
     # ── Forwarded Ports (DNAT) ──
     if config.get("forward_ports"):
-        print(f"  {Colors.BOLD}Forwarded Ports (Bridge → Main VPS){Colors.END}")
+        print(f"  {Colors.BOLD}Forwarded Ports (Bridge → Relay Server){Colors.END}")
         print(f"  ┌─────────────────────────────────────────────────────────────┐")
         print(f"  │  {'Port':<10} {'Destination':<25} {'Status':<22}│")
         print(f"  │  {'─'*10} {'─'*25} {'─'*22}│")
@@ -603,33 +603,33 @@ def cmd_init(args):
 ╚══════════════════════════════════════════════════════════╝{Colors.END}
 
 This wizard will set up your Bridge VPS as a relay between
-Iranian clients and your Main VPS.
+Iranian clients and your Relay Server.
 
 {Colors.DIM}Architecture:
-  [Phone] → [Bridge VPS] → [Main VPS] → [Exit Server] → Internet{Colors.END}
+  [Phone] → [Bridge VPS] → [Relay Server] → [Exit Server] → Internet{Colors.END}
 """)
 
     config = load_config()
 
-    # ── Step 1: Main VPS ──
-    header("Step 1: Main VPS Details")
-    info("Your Main VPS is in Europe, running haproxy + paqet + MTProto.")
+    # ── Step 1: Relay Server ──
+    header("Step 1: Relay Server Details")
+    info("Your Relay Server is in Europe, running haproxy + paqet + MTProto.")
     print()
 
-    config["main_vps_ip"] = ask("Main VPS IP address", config.get("main_vps_ip"), validate_ip)
+    config["main_vps_ip"] = ask("Relay Server IP address", config.get("main_vps_ip"), validate_ip)
     main_ip = config["main_vps_ip"]
 
     # Test connectivity
-    info("Testing connectivity to Main VPS...")
+    info("Testing connectivity to Relay Server...")
     result = run(f"timeout 5 nc -zv {main_ip} 22", capture=True, check=False)
     if result and "succeeded" in result:
-        ok(f"Main VPS {main_ip} is reachable")
+        ok(f"Relay Server {main_ip} is reachable")
     else:
-        warn(f"Cannot reach Main VPS {main_ip}:22 — check firewall/network")
+        warn(f"Cannot reach Relay Server {main_ip}:22 — check firewall/network")
 
     # ── Step 2: Ports ──
     header("Step 2: Ports to Forward")
-    info("These are ports on your Main VPS that clients need to reach.")
+    info("These are ports on your Relay Server that clients need to reach.")
     info("Common ports: 1111 (SOCKS5), 3333 (SOCKS5 Canada), 18888+ (MTProto)")
     print()
 
@@ -641,16 +641,16 @@ Iranian clients and your Main VPS.
 
     # ── Step 3: MTProto ──
     header("Step 3: MTProto Proxies")
-    info("MTProto proxies run on the Main VPS. The bridge just forwards ports.")
-    info("If you already have MTProto on the Main VPS, just add the port above.")
+    info("MTProto proxies run on the Relay Server. The bridge just forwards ports.")
+    info("If you already have MTProto on the Relay Server, just add the port above.")
     print()
 
-    if ask_yn("Do you want to add a new MTProto proxy on the Main VPS?"):
+    if ask_yn("Do you want to add a new MTProto proxy on the Relay Server?"):
         mtproto_port = ask_int("MTProto port", 18889, 1024, 65535)
         mtproto_tunnel = ask("Tunnel to use (London=1111, Canada=3333)", "1111")
-        info(f"Run these commands on your Main VPS to create the MTProto proxy:")
+        info(f"Run these commands on your Relay Server to create the MTProto proxy:")
         print()
-        print(f"    # On Main VPS ({main_ip}):")
+        print(f"    # On Relay Server ({main_ip}):")
         print(f"    SECRET=$(openssl rand -hex 16)")
         print(f"    cat > /tmp/mtprotoproxy-alex/config-{mtproto_port}.py << 'PYEOF'")
         print(f"    PORT = {mtproto_port}")
@@ -664,7 +664,7 @@ Iranian clients and your Main VPS.
         print(f"    # Create systemd service and start it")
         print(f"    # Then get links: journalctl -u mtproto | grep 'tg://proxy'")
         print()
-        info("After setting up MTProto on Main VPS, the port will be forwarded automatically.")
+        info("After setting up MTProto on Relay Server, the port will be forwarded automatically.")
 
     # ── Step 4: Domain ──
     header("Step 4: Domain & Cloudflare")
@@ -737,7 +737,7 @@ Iranian clients and your Main VPS.
 
     ws_path = f"/{secrets.token_hex(8)}"
     local_port = 10001 + len(config["vless_proxies"])
-    socks_port = ask("SOCKS5 port on Main VPS for VLESS outbound", "1111")
+    socks_port = ask("SOCKS5 port on Relay Server for VLESS outbound", "1111")
 
     vless_config = {
         "uuid": vless_uuid,
@@ -792,7 +792,7 @@ def cmd_add_vless(args):
     header("Add New VLESS Tunnel")
 
     label = ask("Label (e.g., Canada, London, Tokyo)", "Canada")
-    socks_port = ask_int("SOCKS5 port on Main VPS", 3333, 1, 65535)
+    socks_port = ask_int("SOCKS5 port on Relay Server", 3333, 1, 65535)
 
     ws_path = f"/{secrets.token_hex(8)}"
     local_port = 10001 + len(config["vless_proxies"])
@@ -835,7 +835,7 @@ def cmd_add_vless(args):
 
 
 def cmd_add_mtproto(args):
-    """Show instructions for adding MTProto on Main VPS."""
+    """Show instructions for adding MTProto on Relay Server."""
     config = load_config()
     if not config.get("main_vps_ip"):
         fail("No configuration found. Run 'bridge-setup init' first.")
@@ -866,9 +866,9 @@ def cmd_add_mtproto(args):
     })
     save_config(config)
 
-    # Print Main VPS setup instructions
+    # Print Relay Server setup instructions
     print(f"""
-    {Colors.BOLD}Now run these commands on your Main VPS ({main_ip}):{Colors.END}
+    {Colors.BOLD}Now run these commands on your Relay Server ({main_ip}):{Colors.END}
 
     # Generate secret
     SECRET=$(openssl rand -hex 16)
@@ -937,7 +937,7 @@ def cmd_list(args):
 ║                    Configured Proxies                     ║
 ╚══════════════════════════════════════════════════════════╝{Colors.END}
 
-  Main VPS:   {config['main_vps_ip']}
+  Relay Server:   {config['main_vps_ip']}
   Bridge IP:  {bridge_ip}
   Domain:     {domain}
 """)
@@ -972,7 +972,7 @@ def cmd_list(args):
             print(f"    {label}:")
             print(f"      Port:    Bridge:{mt_port} → {config['main_vps_ip']}:{mt_port}")
             print(f"      Tunnel:  SOCKS5:{mt_socks}")
-            print(f"      Note:    Get link from Main VPS logs:")
+            print(f"      Note:    Get link from Relay Server logs:")
             print(f"               ssh {config['main_vps_ip']} 'journalctl -u mtproto-{mt_port} --no-pager | grep tg://proxy'")
             print()
 
@@ -1033,9 +1033,9 @@ def cmd_status(args):
         main_ip = config["main_vps_ip"]
         result = run(f"timeout 3 nc -zv {main_ip} 1111", capture=True, check=False)
         if result and "succeeded" in result:
-            ok(f"Main VPS {main_ip}:1111 reachable")
+            ok(f"Relay Server {main_ip}:1111 reachable")
         else:
-            fail(f"Main VPS {main_ip}:1111 NOT reachable")
+            fail(f"Relay Server {main_ip}:1111 NOT reachable")
 
 
 def cmd_remove(args):
@@ -1087,7 +1087,7 @@ def cmd_remove(args):
         save_config(config)
 
         ok(f"Removed MTProto DNAT for port {removed['port']}")
-        warn(f"Remember to stop the MTProto service on the Main VPS too!")
+        warn(f"Remember to stop the MTProto service on the Relay Server too!")
 
 
 def cmd_fix(args):
@@ -1199,7 +1199,7 @@ def print_summary(config):
 
     print(f"  {Colors.BOLD}Bridge VPS IP:{Colors.END} {bridge_ip}")
     print(f"  {Colors.BOLD}Domain:{Colors.END}        {domain}")
-    print(f"  {Colors.BOLD}Main VPS IP:{Colors.END}   {main_ip}")
+    print(f"  {Colors.BOLD}Relay Server IP:{Colors.END}   {main_ip}")
     print()
 
     # VLESS
@@ -1229,7 +1229,7 @@ def print_summary(config):
         for port in config["forward_ports"]:
             print(f"    Bridge:{port} → {main_ip}:{port}")
         print()
-        info("Get MTProto links from Main VPS:")
+        info("Get MTProto links from Relay Server:")
         print(f"    ssh root@{main_ip} 'journalctl -u mtproto-proxy --no-pager | grep tg://proxy'")
         info("Replace EXIT_IP in the links with Bridge IP: " + bridge_ip)
 
@@ -1253,7 +1253,7 @@ def main():
           status        Check all services
           list          List configured proxies
           add-vless     Add a new VLESS tunnel
-          add-mtproto   Add MTProto proxy (prints Main VPS instructions)
+          add-mtproto   Add MTProto proxy (prints Relay Server instructions)
           remove        Remove a proxy
           fix           Diagnose and fix issues
         """)
